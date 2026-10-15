@@ -1,4 +1,5 @@
 #include "jni_hook.hpp"
+#include "class_filter.hpp"
 #include "trace_writer.hpp"
 
 #include <atomic>
@@ -49,6 +50,11 @@ void register_string(jobject o, std::string s) {
 
 thread_local int t_frame_depth = 0;
 thread_local int t_suppress_depth = 0;
+thread_local bool t_filter_frame_selected = false;
+
+bool outside_filter() {
+    return j2c::class_filter.active() && !t_filter_frame_selected;
+}
 thread_local int t_frame_event_count = 0;   // events emitted within current frame
 thread_local bool t_frame_truncated = false;
 thread_local const char* t_current_method = nullptr;
@@ -239,7 +245,7 @@ std::string hex_ptr(const void* p) {
 
 void emit(const std::string& call, const std::string& args, const std::string& ret,
           jmethodID mid = nullptr, const std::string& ret_str = std::string()) {
-    if (t_suppress_depth > 0) return;
+    if (t_suppress_depth > 0 || outside_filter()) return;
     const bool inframe = in_native_frame();
     // Outside a user native frame we normally stay silent (those JNI calls are
     // noise for recovery). The `log-all` agent option opts into logging them.
@@ -324,6 +330,7 @@ jclass JNICALL h_FindClass(JNIEnv* env, const char* name) {
 }
 
 void emit_outside_frame(const std::string& call, const std::string& args, const std::string& ret) {
+    if (outside_filter()) return;
     std::ostringstream os;
     os << "{\"ev\":\"jni-init\",\"ts\":" << TraceWriter::ts_now()
        << ",\"thr\":" << TraceWriter::tid()
@@ -408,6 +415,7 @@ std::string read_jstring(JNIEnv* env, jobject obj) {
 }
 
 void emit_propagate(const char* call, jobject from, jobject to) {
+    if (outside_filter()) return;
     if (!in_native_frame() && !g_log_all.load(std::memory_order_relaxed)) return;
     std::ostringstream os;
     os << "{\"ev\":\"jni\",\"ts\":" << TraceWriter::ts_now()
@@ -1059,6 +1067,8 @@ void install(JNIEnv* env) {
     if (!g_hooked) return;
     env->functions = g_hooked;
 }
+
+void set_filter_frame_selected(bool selected) { t_filter_frame_selected = selected; }
 
 void enter_native_frame() {
     ++t_frame_depth;

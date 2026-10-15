@@ -19,6 +19,9 @@ void enter_native_frame();
 void exit_native_frame();
 bool in_native_frame();
 
+// Current native frame selected by include (independent of ancestor frames).
+void set_filter_frame_selected(bool selected);
+
 // Suspend / resume emission while inside JDK-native methods invoked from
 // within a user native frame (their JNI calls are noise from the
 // reverse-engineering POV).

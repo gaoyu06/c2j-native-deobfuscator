@@ -45,6 +45,22 @@ Current architecture, every surface, and default-vs-preview status:
 
 ---
 
+## Filter trace records by class
+
+Append `include=com.example.*;org.demo.Worker` to the native agent options.
+Quote the entire argument in the shell. Rebuild the library first. Older
+binaries silently ignore the option.
+
+Patterns are case-sensitive and separated by `;`. Dotted and slash-separated
+class names are equivalent. `*` spans subpackages. Repeated options add
+patterns. An empty or omitted list preserves the default behavior.
+
+The filter limits native bind, entry, exit, JNI and exception records.
+Nested calls use the innermost native frame, even with `log-all=true`.
+Outside native frames the throw and catch sites are matched independently.
+Lifecycle and capability records remain visible. Check `includeActive` in the
+first `agent-loaded` or `agent-attached` record in a fresh trace.
+
 ## Architecture at a glance
 
 ```
