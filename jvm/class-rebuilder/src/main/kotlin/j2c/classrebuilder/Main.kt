@@ -2,11 +2,13 @@ package j2c.classrebuilder
 
 import j2c.common.JsonIO
 import j2c.common.RecoveredMethod
+import j2c.common.ResultFiles
 import org.objectweb.asm.ClassReader
 import org.objectweb.asm.ClassWriter
 import org.objectweb.asm.Opcodes
-import org.objectweb.asm.Type
 import org.objectweb.asm.tree.*
+import org.objectweb.asm.tree.analysis.Analyzer
+import org.objectweb.asm.tree.analysis.BasicVerifier
 import picocli.CommandLine
 import picocli.CommandLine.Command
 import picocli.CommandLine.Option
@@ -53,13 +55,18 @@ class ClassRebuilderCmd : Callable<Int> {
 
     @Option(
         names = ["--allow-unverified-classes"],
-        description = ["When ASM frame computation rejects the lifted bytecode for a class, fall back to writing the methods with COMPUTE_MAXS only (no StackMapTable). The class becomes non-loadable but stays decompilable — preserves the lifted opcodes for inspection instead of stubbing them out. Default: true."],
+        description = ["Explicitly allow unverified classes for inspection only. Default: false."],
         arity = "1",
-        defaultValue = "true",
+        defaultValue = "false",
     )
-    var allowUnverifiedClasses: Boolean = true
+    var allowUnverifiedClasses: Boolean = false
 
-    override fun call(): Int {
+    override fun call(): Int = ResultFiles.run("class-rebuilder") {
+        if (Files.exists(output)) {
+            require(listOfNotNull(manifest, recoveredDir).none { Files.isSameFile(it, output) }) {
+                "Output must not overwrite an input file"
+            }
+        }
         val loaderCfg = detectLoaderConfig()
         val recovered = RecoveredIndex.loadDir(recoveredDir)
         System.err.println("Loaded ${recovered.size()} recovered methods")
@@ -70,18 +77,19 @@ class ClassRebuilderCmd : Callable<Int> {
             allowUnverifiedClasses = allowUnverifiedClasses,
         )
         val stats = rebuilder.rebuild(input, output)
+        val status = if (stats.unverifiedClasses == 0) "Wrote" else "WARNING: inspection-only archive"
         System.err.println(
-            "Wrote ${output} | classes=${stats.classes} replaced=${stats.replaced} " +
+            "$status $output | classes=${stats.classes} replaced=${stats.replaced} " +
                 "leftAsStub=${stats.leftAsStub} unverifiedClasses=${stats.unverifiedClasses} " +
                 "unverifiedMethods=${stats.unverifiedMethods} loaderStripped=${stats.loaderStripped} " +
                 "nativeLibsStripped=${stats.nativeLibsStripped}"
         )
-        return 0
     }
 
     private fun detectLoaderConfig(): LoaderConfig {
         manifest?.let {
-            val node = JsonIO.mapper.readTree(Files.newInputStream(it))
+            val node = Files.newInputStream(it).use { stream -> ResultFiles.reader.readTree(stream) }
+            require(node.isObject) { "Expected a manifest object in $it" }
             return LoaderConfig(
                 loaderClass = node.path("loaderClass").asText(null),
                 nativeDir = node.path("nativeDir").asText(null),
@@ -123,20 +131,24 @@ class RecoveredIndex(private val map: Map<Key, RecoveredMethod>) {
                         .forEach { load(it, acc) }
                 }
             }
+            require(acc.isNotEmpty()) { "No method results in $dir" }
             return RecoveredIndex(acc)
         }
 
         private fun load(path: Path, acc: MutableMap<Key, RecoveredMethod>) {
             val text = Files.readString(path)
-            if (text.trimStart().startsWith("[")) {
-                val arr: List<RecoveredMethod> = JsonIO.mapper.readValue(
-                    text,
-                    JsonIO.mapper.typeFactory.constructCollectionType(List::class.java, RecoveredMethod::class.java)
-                )
-                for (m in arr) acc[Key(m.owner, m.name, m.desc)] = m
+            val methods = if (text.trimStart().startsWith("[")) {
+                val type = JsonIO.mapper.typeFactory.constructCollectionType(List::class.java, RecoveredMethod::class.java)
+                ResultFiles.reader.forType(type).readValue<List<RecoveredMethod>>(text)
             } else {
-                val one: RecoveredMethod = JsonIO.mapper.readValue(text, RecoveredMethod::class.java)
-                acc[Key(one.owner, one.name, one.desc)] = one
+                listOf(ResultFiles.reader.forType(RecoveredMethod::class.java).readValue<RecoveredMethod>(text))
+            }
+            require(methods.isNotEmpty()) { "Empty result in $path" }
+            for (method in methods) {
+                val key = Key(method.owner, method.name, method.desc)
+                require(method.owner.isNotBlank() && method.name.isNotBlank() && method.desc.isNotBlank() &&
+                    method.instructions.isNotEmpty()) { "Incomplete method in $path" }
+                require(acc.putIfAbsent(key, method) == null) { "Duplicate method $key in $path" }
             }
         }
     }
@@ -157,7 +169,7 @@ class ClassRebuilder(
     private val recovered: RecoveredIndex,
     private val annotateRuntimeValues: Boolean = true,
     private val inlineTraceMarkers: Boolean = false,
-    private val allowUnverifiedClasses: Boolean = true,
+    private val allowUnverifiedClasses: Boolean = false,
 ) {
     private val loaderClass: String? get() = loaderCfg.loaderClass
     private val nativeDir: String? get() = loaderCfg.nativeDir
@@ -168,6 +180,17 @@ class ClassRebuilder(
     private var anyDynamicSeen = false
 
     fun rebuild(input: Path, output: Path): RebuildStats {
+        require(!Files.exists(output) || !Files.isSameFile(input, output)) { "Input and output must differ" }
+        require(recovered.size() > 0) { "No method results supplied" }
+        return ResultFiles.file(output) { temporary ->
+            val stats = writeArchive(input, temporary)
+            require(stats.leftAsStub == 0) { "Missing method results: ${stats.leftAsStub}" }
+            require(stats.replaced > 0) { "No supplied results matched the input" }
+            stats
+        }
+    }
+
+    private fun writeArchive(input: Path, output: Path): RebuildStats {
         val stats = RebuildStats()
         JarFile(input.toFile()).use { jar ->
             Files.newOutputStream(output).use { fos ->
@@ -257,7 +280,7 @@ class ClassRebuilder(
             if ((m.access and Opcodes.ACC_NATIVE) == 0) continue
             val rec = recovered.lookup(cn.name, m.name, m.desc)
             if (rec == null) {
-                if (m.name != "registerNativesForClass") stats.leftAsStub++
+                stats.leftAsStub++
                 continue
             }
             val emitter = AsmEmitter(
@@ -318,57 +341,34 @@ class ClassRebuilder(
         fun makeWriter(flags: Int): ClassWriter = object : ClassWriter(flags) {
             override fun getCommonSuperClass(type1: String, type2: String): String =
                 try { super.getCommonSuperClass(type1, type2) }
-                catch (_: Throwable) { "java/lang/Object" }
+                catch (_: TypeNotPresentException) { "java/lang/Object" }
         }
 
-        // Tier 1: verifying jar — try COMPUTE_FRAMES. If the lifted opcodes
-        // type-check cleanly the resulting class loads in any JVM.
+        // Computing frames is not verification. Check the serialized methods before publication.
         try {
             val writer = makeWriter(framesFlags)
             cn.accept(writer)
-            return writer.toByteArray()
-        } catch (t1: Throwable) {
-            if (replacedMethods.isEmpty()) throw IllegalStateException("class write failed but no methods replaced — bug")
-
-            // Tier 2: best-effort decompilable jar — emit with COMPUTE_MAXS
-            // only. No StackMapTable means the JVM rejects the class at load
-            // time, but javap / CFR / IntelliJ still see the full lifted
-            // opcode stream. Each replaced method gets a leading
-            // `j2c/Trace.UNVERIFIED_<name>()V` marker so a decompiler view
-            // surfaces "this body is best-effort" without us pulling tricks
-            // on the bytecode itself.
-            //
-            // Before the write we run a stack balancer over each body so a
-            // decompiler walking the insns doesn't pop from an empty stack
-            // (the typical Vineflower / CFR crash on lifted-but-broken
-            // output — see BytecodeNormalizer).
-            if (allowUnverifiedClasses) {
-                try {
-                    for (mm in replacedMethods) {
-                        BytecodeNormalizer.normalize(mm)
-                        prependUnverifiedMarker(mm)
-                    }
-                    val writer = makeWriter(ClassWriter.COMPUTE_MAXS)
-                    cn.accept(writer)
-                    stats.unverifiedClasses++
-                    stats.unverifiedMethods += replacedMethods.size
-                    System.err.println(
-                        "Class ${cn.name}: lifted bodies failed frame verification (${t1.javaClass.simpleName}) — " +
-                            "writing ${replacedMethods.size} method(s) as non-loadable but decompilable."
-                    )
-                    return writer.toByteArray()
-                } catch (_: Throwable) {
-                    // fall through to tier 3
-                }
+            val result = writer.toByteArray()
+            val emitted = ClassNode()
+            ClassReader(result).accept(emitted, ClassReader.SKIP_DEBUG)
+            for (method in emitted.methods) {
+                if (method.access and (Opcodes.ACC_ABSTRACT or Opcodes.ACC_NATIVE) != 0) continue
+                Analyzer(BasicVerifier()).analyze(emitted.name, method)
             }
-
-            // Tier 3: full stub fallback — we couldn't even write the class
-            // structurally. Reset bodies + retry with COMPUTE_FRAMES so the
-            // rest of the jar still ships.
-            for (mm in replacedMethods) replaceWithDefaultReturn(mm)
-            System.err.println("Class ${cn.name}: ASM rejected even the unverified write — re-stubbing ${replacedMethods.size} method(s).")
-            val writer = makeWriter(framesFlags)
+            return result
+        } catch (failure: Exception) {
+            if (!allowUnverifiedClasses || replacedMethods.isEmpty()) {
+                throw IllegalStateException("Class ${cn.name} failed validation: ${failure.message}", failure)
+            }
+            System.err.println("WARNING: ${cn.name} failed validation. Output is for inspection only.")
+            for (method in replacedMethods) {
+                BytecodeNormalizer.normalize(method)
+                prependUnverifiedMarker(method)
+            }
+            val writer = makeWriter(ClassWriter.COMPUTE_MAXS)
             cn.accept(writer)
+            stats.unverifiedClasses++
+            stats.unverifiedMethods += replacedMethods.size
             return writer.toByteArray()
         }
     }
@@ -387,40 +387,6 @@ class ClassRebuilder(
         markerKindsUsed += "UNVERIFIED_$safeTok"
         val first = insns.first
         if (first != null) insns.insertBefore(first, marker) else insns.add(marker)
-    }
-
-    private fun isAlreadyStub(m: MethodNode): Boolean {
-        val arr = m.instructions?.toArray() ?: return false
-        // Heuristic: 2 or 3 insns where the first is an INVOKESTATIC to j2c/Trace.
-        if (arr.size > 3) return false
-        val first = arr.firstOrNull() ?: return false
-        return first is MethodInsnNode && first.owner == "j2c/Trace"
-    }
-
-    /** Replace `m`'s body with a verifier-safe stub: a marker INVOKESTATIC
-     *  to j2c/Trace + a default-return for the declared descriptor.
-     *  Used as fallback when ASM rejects our recovered body's stack model. */
-    private fun replaceWithDefaultReturn(m: MethodNode) {
-        val il = InsnList()
-        // Sanitize the marker method-name token: JVM method names disallow
-        // `.;[/<>` but allow `$`. Replace anything we don't want.
-        val safeTok = m.name.replace(Regex("[.;\\[/<>]"), "_")
-        il.add(MethodInsnNode(Opcodes.INVOKESTATIC, "j2c/Trace",
-            "STACK_UNRECOVERED_$safeTok", "()V", false))
-        markerKindsUsed += "STACK_UNRECOVERED_$safeTok"
-        val ret = m.desc.substringAfterLast(')')
-        when (ret.firstOrNull() ?: 'V') {
-            'V' -> il.add(InsnNode(Opcodes.RETURN))
-            'I', 'B', 'C', 'S', 'Z' -> { il.add(InsnNode(Opcodes.ICONST_0)); il.add(InsnNode(Opcodes.IRETURN)) }
-            'J' -> { il.add(InsnNode(Opcodes.LCONST_0)); il.add(InsnNode(Opcodes.LRETURN)) }
-            'F' -> { il.add(InsnNode(Opcodes.FCONST_0)); il.add(InsnNode(Opcodes.FRETURN)) }
-            'D' -> { il.add(InsnNode(Opcodes.DCONST_0)); il.add(InsnNode(Opcodes.DRETURN)) }
-            else -> { il.add(InsnNode(Opcodes.ACONST_NULL)); il.add(InsnNode(Opcodes.ARETURN)) }
-        }
-        m.instructions = il
-        m.tryCatchBlocks = mutableListOf()
-        m.maxStack = -1
-        m.maxLocals = -1
     }
 
     /**

@@ -26,9 +26,9 @@ points (direct `Java_*` exports and `RegisterNatives` registrations), and
 [`docs/generic-recovery.md`](docs/generic-recovery.md). Ghidra is only a later
 option when the JAR cannot run and you want pseudo-C method bodies.
 
-The dynamic path and optional method-body plugins can emit an `out.jar` whose
-native-method stubs are replaced with *best-effort recovered bodies*. Coverage
-is per method: unobserved or unlifted methods may keep a stub. Static-lite
+The dynamic path and optional method-body plugins produce best-effort
+results. A successful build does not establish behavioral equivalence.
+Static-lite
 first produces an auditable method manifest and verifier-safe stubs. Emulation
 can add runtime registration data, decrypted constants, and a pure-function
 oracle.
@@ -44,6 +44,24 @@ Current architecture, every surface, and default-vs-preview status:
 ([中文](docs/overview.zh-CN.md)).
 
 ---
+
+## Result validation
+
+- `trace-to-bytecode` requires a new or empty output directory. A malformed
+  JSON line, a truncation marker, unbalanced calls, or missing methods marked
+  as required in the manifest cause a nonzero exit. A filtered trace may not
+  cover the entire manifest.
+- `class-rebuilder` rejects empty, duplicate, missing or invalid method results.
+  It checks modified classes with ASM before replacing the destination JAR.
+  A failed build leaves the previous file intact. Check the exit status before
+  using any existing output.
+- `--allow-unverified-classes=true` explicitly permits an inspection-only
+  archive if class verification fails. The command warns when this happens.
+  The flag does not waive input or completeness checks. ASM checks do not
+  guarantee that a JAR will load or run in its target environment.
+
+The validation policy was inspired by [benjamin920102’s proposal in #20](https://github.com/gaoyu06/c2j-native-deobfuscator/pull/20)
+and implemented independently.
 
 ## Filter trace records by class
 
