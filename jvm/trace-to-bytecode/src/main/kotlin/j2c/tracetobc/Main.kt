@@ -1,10 +1,12 @@
 package j2c.tracetobc
 
+import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.JsonNode
 import j2c.common.JsonIO
 import j2c.common.ManifestJson
 import j2c.common.RecoveredInsn
 import j2c.common.RecoveredMethod
+import j2c.common.ResultFiles
 import picocli.CommandLine
 import picocli.CommandLine.Command
 import picocli.CommandLine.Option
@@ -26,41 +28,65 @@ class TraceToBytecodeCmd : Callable<Int> {
     @Option(names = ["--manifest"], required = true, description = ["manifest.json from manifest-merge"])
     lateinit var manifest: Path
 
-    @Option(names = ["-o", "--output"], required = true, description = ["Output directory for recovered/*.json"])
+    @Option(names = ["-o", "--output"], required = true, description = ["New or empty directory for recovered/*.json"])
     lateinit var output: Path
 
     @Option(names = ["--confidence"], description = ["Confidence label to attach to outputs"])
     var confidence: String = "low"
 
-    override fun call(): Int {
-        val mani: ManifestJson = JsonIO.read(manifest)
+    override fun call(): Int = ResultFiles.run("trace-to-bytecode") {
+        val mani: ManifestJson = Files.newInputStream(manifest).use {
+            ResultFiles.reader.forType(ManifestJson::class.java).readValue(it)
+        }
         val events = parseTrace(trace)
         val groups = groupByMethodInvocation(events)
         val byMethod = mutableMapOf<MethodKey, MutableList<TraceGroup>>()
         for (g in groups) {
             byMethod.getOrPut(g.method) { mutableListOf() }.add(g)
         }
-        Files.createDirectories(output)
+        require(byMethod.isNotEmpty()) { "Trace contains no complete invocations" }
+        val missing = mani.classes.sumOf { cls ->
+            cls.methods.count { method ->
+                method.isObfuscatedNative &&
+                    MethodKey(cls.name, method.name, method.desc) !in byMethod
+            }
+        }
+        require(missing == 0) { "Missing manifest methods in trace: $missing" }
+        ResultFiles.directory(output) { staged ->
+            writeResults(mani, events, byMethod, staged)
+        }
+        System.err.println("Recovered ${byMethod.size} methods → $output")
+    }
+
+    private fun writeResults(
+        mani: ManifestJson,
+        events: List<JsonNode>,
+        byMethod: Map<MethodKey, List<TraceGroup>>,
+        staged: Path,
+    ) {
         // One shared translator so symbols (jclass/jmethodID/jfieldID/jstring
         // observed in any frame) carry across method invocations.
         val translator = TraceTranslator(mani)
         translator.warmup(events)
-        var produced = 0
         for ((mk, invocations) in byMethod) {
             // Pick the longest (most informative) trace for this method
-            val pick = invocations.maxByOrNull { it.events.size } ?: continue
+            val pick = invocations.maxBy { it.events.size }
             // Union of exception types observed across ALL invocations of
             // this method — single-invocation traces may not exercise every
             // catch path, but we want to surface every type we ever saw.
             val excTypes = invocations.flatMap { it.exceptionsObserved }.toSortedSet().toList()
             val recovered = translator.translate(mk, pick.events, confidence)
                 .copy(exceptionsObserved = excTypes)
-            val file = output.resolve("${safeFilename(mk)}.json")
+            require(recovered.instructions.isNotEmpty()) { "Empty result for $mk" }
+            val file = staged.resolve("${safeFilename(mk)}.json")
+            require(file.parent == staged) { "Invalid result filename" }
+            try {
+                Files.createFile(file)
+            } catch (e: java.nio.file.FileAlreadyExistsException) {
+                throw IllegalArgumentException("Result filename collision for $mk", e)
+            }
             JsonIO.write(file, recovered)
-            produced++
         }
-        System.err.println("Recovered $produced methods → $output")
-        return 0
     }
 
     private fun safeFilename(mk: MethodKey): String {
@@ -83,13 +109,33 @@ data class TraceGroup(
 
 private fun parseTrace(path: Path): List<JsonNode> {
     val list = mutableListOf<JsonNode>()
-    Files.newBufferedReader(path).use { r ->
-        r.lines().forEach { line ->
-            val l = line.trim()
-            if (l.isEmpty()) return@forEach
-            try {
-                list.add(JsonIO.mapper.readTree(l))
-            } catch (ignore: Throwable) { /* skip malformed */ }
+    val threadedEvents = setOf("enter", "exit", "jni", "exc", "excCatch")
+    Files.newBufferedReader(path).useLines { lines ->
+        lines.forEachIndexed { index, line ->
+            if (line.isBlank()) return@forEachIndexed
+            fun location() = "$path:${index + 1}"
+            val event = try {
+                ResultFiles.reader.readTree(line)
+            } catch (e: JsonProcessingException) {
+                throw IllegalArgumentException("${location()}: malformed JSON at column ${e.location?.columnNr}", e)
+            }
+            val kind = event.path("ev").textValue()
+            require(!kind.isNullOrBlank()) { "${location()}: missing event type" }
+            require(kind != "truncate") { "${location()}: truncated trace" }
+            if (kind in threadedEvents) {
+                val thread = event.path("thr")
+                require(thread.isIntegralNumber && thread.canConvertToLong()) { "${location()}: invalid thread id" }
+            }
+            if (kind == "enter" || kind == "exit") {
+                for (field in listOf("owner", "name", "desc")) {
+                    require(!event.path(field).textValue().isNullOrBlank()) { "${location()}: missing $field" }
+                }
+            }
+            if (kind == "jni" || kind == "exc" || kind == "excCatch") {
+                val field = if (kind == "jni") "call" else "excType"
+                require(!event.path(field).textValue().isNullOrBlank()) { "${location()}: missing $field" }
+            }
+            list.add(event)
         }
     }
     return list
@@ -210,8 +256,12 @@ private fun groupByMethodInvocation(events: List<JsonNode>): List<TraceGroup> {
                 )
             }
             "exit" -> {
-                val stack = perThread[thr] ?: continue
-                val frame = stack.removeLastOrNull() ?: continue
+                val frame = requireNotNull(perThread[thr]?.removeLastOrNull()) {
+                    "Unexpected exit on thread $thr"
+                }
+                require(frame.key == MethodKey(ev["owner"].asText(), ev["name"].asText(), ev["desc"].asText())) {
+                    "Mismatched exit on thread $thr, expected ${frame.key}"
+                }
                 result.add(TraceGroup(
                     frame.key,
                     collapseRepeats(frame.jniBuf),
@@ -232,6 +282,8 @@ private fun groupByMethodInvocation(events: List<JsonNode>): List<TraceGroup> {
             }
         }
     }
+    val open = perThread.values.sumOf { it.size }
+    require(open == 0) { "Trace ended with $open unfinished invocations" }
     return result
 }
 

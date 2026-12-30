@@ -5,6 +5,7 @@ plugins {
 
 dependencies {
     implementation(project(":common"))
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
 application {
