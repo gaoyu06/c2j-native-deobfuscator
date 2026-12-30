@@ -1,7 +1,7 @@
 // j2c-dumper JVMTI agent.
 //
 // Usage:
-//   -agentpath:j2c_agent.dll=trace=PATH[,native-only=true]
+//   "-agentpath:j2c_agent.dll=trace=PATH,include=obf.*;native.*"
 //
 // Functions:
 //   1. On VMInit: install our hooked JNIEnv function table on the main thread,
@@ -15,6 +15,9 @@
 
 #include "trace_writer.hpp"
 #include "jni_hook.hpp"
+#include "class_filter.hpp"
+#include <vector>
+#include <tuple>
 
 #include <jvmti.h>
 #include <cstdio>
@@ -28,6 +31,10 @@ namespace hook = j2c::jni_hook;
 namespace {
 
 std::string g_trace_path = "trace.jsonl";
+// Every native frame participates, including excluded/JDK frames.
+thread_local std::vector<bool> g_selected_frames;
+std::string g_include_options;
+j2c::ClassFilter g_ignored_caught_types;
 
 std::string esc(const char* s) {
     if (!s) return "null";
@@ -67,6 +74,12 @@ void parse_options(const char* options) {
         std::string k = pair.substr(0, eq);
         std::string v = eq == std::string::npos ? "" : pair.substr(eq + 1);
         if (k == "trace") g_trace_path = v;
+        else if (k == "include") {
+            j2c::class_filter.add(v);
+            if (!g_include_options.empty()) g_include_options += ";";
+            g_include_options += v;
+        }
+        else if (k == "ignore-caught") g_ignored_caught_types.add(v);
         else if (k == "log-all" && (v == "1" || v == "true")) hook::set_log_all(true);
         else if (k == "max-frame-events") {
             try { hook::set_max_frame_events(std::stoi(v)); } catch (...) {}
@@ -118,6 +131,7 @@ void JNICALL on_thread_start(jvmtiEnv* jvmti, JNIEnv* jni, jthread thread) {
 void JNICALL on_native_method_bind(jvmtiEnv* jvmti, JNIEnv* jni, jthread thread,
                                    jmethodID method, void* address, void** new_address_ptr) {
     auto [cname, nm, ds] = method_info(jvmti, method);
+    if (!j2c::class_filter.matches(cname)) return;
     std::ostringstream os;
     os << "{\"ev\":\"bind\",\"ts\":" << TraceWriter::ts_now()
        << ",\"thr\":" << TraceWriter::tid()
@@ -143,7 +157,12 @@ void JNICALL on_method_entry(jvmtiEnv* jvmti, JNIEnv* jni, jthread thread,
     // JDK native methods called from inside a user native frame should not
     // contribute JNI events to the recovery trace — they're internal noise
     // (e.g. String.getBytes uses byte-array ops we'd otherwise capture).
-    if (is_jdk_native(cname)) {
+    if (j2c::class_filter.active()) {
+        const bool selected = !is_jdk_native(cname) && j2c::class_filter.matches(cname);
+        g_selected_frames.push_back(selected);
+        hook::set_filter_frame_selected(selected);
+        if (!selected) return;
+    } else if (is_jdk_native(cname)) {
         if (hook::in_native_frame()) hook::enter_suppress_frame();
         return;
     }
@@ -155,6 +174,30 @@ void JNICALL on_method_entry(jvmtiEnv* jvmti, JNIEnv* jni, jthread thread,
        << ",\"name\":" << esc(nm.c_str())
        << ",\"desc\":" << esc(ds.c_str()) << "}";
     TraceWriter::instance().write_line(os.str());
+}
+
+// With no native frame, match the throw and catch sites independently.
+bool include_exception_site(const std::string& owner) {
+    if (!j2c::class_filter.active()) return true;
+    if (!g_selected_frames.empty()) return g_selected_frames.back();
+    return j2c::class_filter.matches(owner);
+}
+
+std::string exception_type(jvmtiEnv* jvmti, JNIEnv* jni, jobject exception) {
+    jclass ec = jni->GetObjectClass(exception);
+    char* ec_sig = nullptr;
+    if (ec) jvmti->GetClassSignature(ec, &ec_sig, nullptr);
+    std::string ec_name = ec_sig ? ec_sig : "";
+    if (ec_name.size() >= 2 && ec_name.front() == 'L' && ec_name.back() == ';') {
+        ec_name = ec_name.substr(1, ec_name.size() - 2);
+    }
+    if (ec_sig) jvmti->Deallocate((unsigned char*) ec_sig);
+    return ec_name;
+}
+
+// Never suppress an unresolved type or a throw without a Java handler.
+bool ignore_caught(const std::string& type) {
+    return !type.empty() && g_ignored_caught_types.active() && g_ignored_caught_types.matches(type);
 }
 
 // Exception thrown inside (or propagated through) a user native frame. We
@@ -171,18 +214,11 @@ void JNICALL on_exception(jvmtiEnv* jvmti, JNIEnv* jni, jthread thread,
     // NOTE: don't gate on in_native_frame() here. With native-obfuscator's
     // wrappers, exceptions are typically caught + cleared by the C++ side
     // before MethodExit ever fires, so the exception is reported on what
-    // looks like the "outside" thread state. We record every user-method
-    // exception and let the translator filter at frame association time.
+    // looks like the "outside" thread state.
     auto [tcname, tnm, tds] = method_info(jvmti, method);
-    // Resolve exception class
-    jclass ec = jni->GetObjectClass(exception);
-    char* ec_sig = nullptr;
-    if (ec) jvmti->GetClassSignature(ec, &ec_sig, nullptr);
-    std::string ec_name = ec_sig ? ec_sig : "";
-    if (ec_name.size() >= 2 && ec_name.front() == 'L' && ec_name.back() == ';') {
-        ec_name = ec_name.substr(1, ec_name.size() - 2);
-    }
-    if (ec_sig) jvmti->Deallocate((unsigned char*) ec_sig);
+    if (!include_exception_site(tcname)) return;
+    const auto ec_name = exception_type(jvmti, jni, exception);
+    if (catch_method != nullptr && ignore_caught(ec_name)) return;
     std::ostringstream os;
     os << "{\"ev\":\"exc\",\"ts\":" << TraceWriter::ts_now()
        << ",\"thr\":" << TraceWriter::tid()
@@ -206,14 +242,9 @@ void JNICALL on_exception_catch(jvmtiEnv* jvmti, JNIEnv* jni, jthread thread,
                                 jmethodID method, jlocation location,
                                 jobject exception) {
     auto [tcname, tnm, tds] = method_info(jvmti, method);
-    jclass ec = jni->GetObjectClass(exception);
-    char* ec_sig = nullptr;
-    if (ec) jvmti->GetClassSignature(ec, &ec_sig, nullptr);
-    std::string ec_name = ec_sig ? ec_sig : "";
-    if (ec_name.size() >= 2 && ec_name.front() == 'L' && ec_name.back() == ';') {
-        ec_name = ec_name.substr(1, ec_name.size() - 2);
-    }
-    if (ec_sig) jvmti->Deallocate((unsigned char*) ec_sig);
+    if (!include_exception_site(tcname)) return;
+    const auto ec_name = exception_type(jvmti, jni, exception);
+    if (ignore_caught(ec_name)) return;
     std::ostringstream os;
     os << "{\"ev\":\"excCatch\",\"ts\":" << TraceWriter::ts_now()
        << ",\"thr\":" << TraceWriter::tid()
@@ -230,7 +261,14 @@ void JNICALL on_method_exit(jvmtiEnv* jvmti, JNIEnv* jni, jthread thread,
                             jvalue return_value) {
     if (!method_is_native(jvmti, method)) return;
     auto [cname, nm, ds] = method_info(jvmti, method);
-    if (is_jdk_native(cname)) {
+    if (j2c::class_filter.active()) {
+        // Live attach can observe an exit whose entry preceded attachment.
+        if (g_selected_frames.empty()) return;
+        const bool selected = g_selected_frames.back();
+        g_selected_frames.pop_back();
+        hook::set_filter_frame_selected(!g_selected_frames.empty() && g_selected_frames.back());
+        if (!selected) return;
+    } else if (is_jdk_native(cname)) {
         if (hook::in_native_frame()) hook::exit_suppress_frame();
         return;
     }
@@ -357,6 +395,9 @@ jint init_agent(JavaVM* vm, char* options, bool live_attach) {
        << ",\"mode\":" << esc(live_attach ? "live-attach" : "startup")
        << ",\"phase\":" << esc(pname)
        << ",\"logAll\":" << (hook::log_all() ? "true" : "false")
+       << ",\"include\":" << esc(g_include_options.c_str())
+       << ",\"includeActive\":" << (j2c::class_filter.active() ? "true" : "false")
+       << ",\"ignoreCaughtActive\":" << (g_ignored_caught_types.active() ? "true" : "false")
        << ",\"trace\":" << esc(g_trace_path.c_str()) << "}";
     TraceWriter::instance().write_line(lc.str());
 

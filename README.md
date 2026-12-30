@@ -45,6 +45,34 @@ Current architecture, every surface, and default-vs-preview status:
 
 ---
 
+## Filter trace records by class
+
+Append `include=com.example.*;org.demo.Worker` to the native agent options.
+Quote the entire argument in the shell. Rebuild the library first. Older
+binaries silently ignore the option.
+
+Patterns are case-sensitive and separated by `;`. Dotted and slash-separated
+class names are equivalent. `*` spans subpackages. Repeated options add
+patterns. An empty or omitted list preserves the default behavior.
+
+The filter limits native bind, entry, exit, JNI and exception records.
+Nested calls use the innermost native frame, even with `log-all=true`.
+Outside native frames the throw and catch sites are matched independently.
+Lifecycle and capability records remain visible. Check `includeActive` in the
+first `agent-loaded` or `agent-attached` record in a fresh trace.
+
+### Silence expected, caught exceptions
+
+Append `ignore-caught=java.nio.file.NoSuchFileException` to the agent options
+to silence missing-file checks. This option matches exception types, using
+the same pattern syntax as `include`. It omits both the throw when JVMTI
+reports a Java handler and the matching catch event. Unhandled throws
+remain visible within the selected class scope. A rethrow is a new event.
+
+The option is off by default. Check `ignoreCaughtActive` in the startup
+record. Use narrow patterns where possible. `ignore-caught=*` also hides
+useful handled exceptions and can leave the trace incomplete.
+
 ## Architecture at a glance
 
 ```
