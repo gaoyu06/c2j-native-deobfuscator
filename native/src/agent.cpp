@@ -34,6 +34,7 @@ std::string g_trace_path = "trace.jsonl";
 // Every native frame participates, including excluded/JDK frames.
 thread_local std::vector<bool> g_selected_frames;
 std::string g_include_options;
+j2c::ClassFilter g_ignored_caught_types;
 
 std::string esc(const char* s) {
     if (!s) return "null";
@@ -78,6 +79,7 @@ void parse_options(const char* options) {
             if (!g_include_options.empty()) g_include_options += ";";
             g_include_options += v;
         }
+        else if (k == "ignore-caught") g_ignored_caught_types.add(v);
         else if (k == "log-all" && (v == "1" || v == "true")) hook::set_log_all(true);
         else if (k == "max-frame-events") {
             try { hook::set_max_frame_events(std::stoi(v)); } catch (...) {}
@@ -181,6 +183,23 @@ bool include_exception_site(const std::string& owner) {
     return j2c::class_filter.matches(owner);
 }
 
+std::string exception_type(jvmtiEnv* jvmti, JNIEnv* jni, jobject exception) {
+    jclass ec = jni->GetObjectClass(exception);
+    char* ec_sig = nullptr;
+    if (ec) jvmti->GetClassSignature(ec, &ec_sig, nullptr);
+    std::string ec_name = ec_sig ? ec_sig : "";
+    if (ec_name.size() >= 2 && ec_name.front() == 'L' && ec_name.back() == ';') {
+        ec_name = ec_name.substr(1, ec_name.size() - 2);
+    }
+    if (ec_sig) jvmti->Deallocate((unsigned char*) ec_sig);
+    return ec_name;
+}
+
+// Never suppress an unresolved type or a throw without a Java handler.
+bool ignore_caught(const std::string& type) {
+    return !type.empty() && g_ignored_caught_types.active() && g_ignored_caught_types.matches(type);
+}
+
 // Exception thrown inside (or propagated through) a user native frame. We
 // record the throw site + exception type so the translator can credit each
 // native frame that's currently on the per-thread stack — the catch may be
@@ -195,19 +214,11 @@ void JNICALL on_exception(jvmtiEnv* jvmti, JNIEnv* jni, jthread thread,
     // NOTE: don't gate on in_native_frame() here. With native-obfuscator's
     // wrappers, exceptions are typically caught + cleared by the C++ side
     // before MethodExit ever fires, so the exception is reported on what
-    // looks like the "outside" thread state. We record every user-method
-    // exception and let the translator filter at frame association time.
+    // looks like the "outside" thread state.
     auto [tcname, tnm, tds] = method_info(jvmti, method);
     if (!include_exception_site(tcname)) return;
-    // Resolve exception class
-    jclass ec = jni->GetObjectClass(exception);
-    char* ec_sig = nullptr;
-    if (ec) jvmti->GetClassSignature(ec, &ec_sig, nullptr);
-    std::string ec_name = ec_sig ? ec_sig : "";
-    if (ec_name.size() >= 2 && ec_name.front() == 'L' && ec_name.back() == ';') {
-        ec_name = ec_name.substr(1, ec_name.size() - 2);
-    }
-    if (ec_sig) jvmti->Deallocate((unsigned char*) ec_sig);
+    const auto ec_name = exception_type(jvmti, jni, exception);
+    if (catch_method != nullptr && ignore_caught(ec_name)) return;
     std::ostringstream os;
     os << "{\"ev\":\"exc\",\"ts\":" << TraceWriter::ts_now()
        << ",\"thr\":" << TraceWriter::tid()
@@ -232,14 +243,8 @@ void JNICALL on_exception_catch(jvmtiEnv* jvmti, JNIEnv* jni, jthread thread,
                                 jobject exception) {
     auto [tcname, tnm, tds] = method_info(jvmti, method);
     if (!include_exception_site(tcname)) return;
-    jclass ec = jni->GetObjectClass(exception);
-    char* ec_sig = nullptr;
-    if (ec) jvmti->GetClassSignature(ec, &ec_sig, nullptr);
-    std::string ec_name = ec_sig ? ec_sig : "";
-    if (ec_name.size() >= 2 && ec_name.front() == 'L' && ec_name.back() == ';') {
-        ec_name = ec_name.substr(1, ec_name.size() - 2);
-    }
-    if (ec_sig) jvmti->Deallocate((unsigned char*) ec_sig);
+    const auto ec_name = exception_type(jvmti, jni, exception);
+    if (ignore_caught(ec_name)) return;
     std::ostringstream os;
     os << "{\"ev\":\"excCatch\",\"ts\":" << TraceWriter::ts_now()
        << ",\"thr\":" << TraceWriter::tid()
@@ -392,6 +397,7 @@ jint init_agent(JavaVM* vm, char* options, bool live_attach) {
        << ",\"logAll\":" << (hook::log_all() ? "true" : "false")
        << ",\"include\":" << esc(g_include_options.c_str())
        << ",\"includeActive\":" << (j2c::class_filter.active() ? "true" : "false")
+       << ",\"ignoreCaughtActive\":" << (g_ignored_caught_types.active() ? "true" : "false")
        << ",\"trace\":" << esc(g_trace_path.c_str()) << "}";
     TraceWriter::instance().write_line(lc.str());
 

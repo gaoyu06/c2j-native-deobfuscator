@@ -61,6 +61,18 @@ Outside native frames the throw and catch sites are matched independently.
 Lifecycle and capability records remain visible. Check `includeActive` in the
 first `agent-loaded` or `agent-attached` record in a fresh trace.
 
+### Silence expected, caught exceptions
+
+Append `ignore-caught=java.nio.file.NoSuchFileException` to the agent options
+to silence missing-file checks. This option matches exception types, using
+the same pattern syntax as `include`. It omits both the throw when JVMTI
+reports a Java handler and the matching catch event. Unhandled throws
+remain visible within the selected class scope. A rethrow is a new event.
+
+The option is off by default. Check `ignoreCaughtActive` in the startup
+record. Use narrow patterns where possible. `ignore-caught=*` also hides
+useful handled exceptions and can leave the trace incomplete.
+
 ## Architecture at a glance
 
 ```
